@@ -77,8 +77,24 @@ inputs:
   fail-on-conflict:
     description: >-
       Fail before pushing or modifying a pull request when the merge conflicts.
+      A conflict that falls entirely inside "exclude-paths" is not such a conflict:
+      it is resolved in the target branch's favour, so this setting never fires for it.
     required: false
     default: 'false'
+  exclude-paths:
+    description: >-
+      Comma- or newline-separated pathspecs (for example ".tekton/,docs/generated")
+      whose content always comes from "target-branch": a sync never changes them,
+      and a conflict confined to them is resolved by keeping the target's copy
+      instead of failing the run. For paths the destination owns and the source
+      does not, such as generated files or per-branch pipeline definitions.
+      Requires merge-strategy: merge. Pathspec magic, absolute paths, ".." and
+      whole-tree patterns (*, **) are rejected. What a run withheld is reported in
+      the "excluded-files" output, the summary and the pull request body, because an
+      excluded path stops receiving source changes - including security fixes - and
+      a confined conflict is resolved without asking anyone.
+    required: false
+    default: ''
   upstream-token:
     description: >-
       Token used to fetch from the upstream repository. Only needed when the
@@ -189,6 +205,11 @@ outputs:
     description: 'Number of commits the pull request brings in.'
   pushed:
     description: '"true" when the head branch was pushed to the fork.'
+  excluded-files:
+    description: >-
+      Newline-separated files inside "exclude-paths" whose incoming content this
+      run withheld (empty when the source brought nothing for those paths). This
+      is the audit trail for an excluded path no longer receiving source changes.
   checked-count:
     description: '"python-index" mode: number of requirements inspected.'
   failed-count:

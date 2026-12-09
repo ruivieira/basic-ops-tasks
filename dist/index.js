@@ -34462,6 +34462,41 @@ const execFileAsync = promisify(execFile);
 function errorMessage$1(error) {
     return error instanceof Error ? error.message : String(error);
 }
+/**
+ * Reject an exclude-paths entry that could be read as a git option or reach outside the tree.
+ *
+ * Entries are passed to git as pathspecs, so a leading "-" would become an option, magic
+ * prefixes (":(top)", ":!") change the match or exclude everything else, and ".." or an
+ * absolute path can name files the checkout does not contain. None of those are needed to
+ * describe a path inside the repository.
+ */
+function validateExcludePath(pathspec) {
+    if (pathspec.length === 0)
+        throw new Error('exclude-paths entries must not be empty');
+    if (/[\0\n\r]/.test(pathspec))
+        throw new Error(`exclude-paths entry ${JSON.stringify(pathspec)} must be a single line`);
+    if (pathspec.startsWith('-')) {
+        throw new Error(`exclude-paths entry "${pathspec}" must not start with "-" (it would be read as a git option)`);
+    }
+    if (pathspec.startsWith(':')) {
+        throw new Error(`exclude-paths entry "${pathspec}" must not use pathspec magic`);
+    }
+    if (pathspec.startsWith('/') || /^[A-Za-z]:[\\/]/.test(pathspec)) {
+        throw new Error(`exclude-paths entry "${pathspec}" must be relative to the repository root`);
+    }
+    if (pathspec.split(/[\\/]/).includes('..')) {
+        throw new Error(`exclude-paths entry "${pathspec}" must not contain ".."`);
+    }
+    if (pathspec === '.' || pathspec === './') {
+        throw new Error(`exclude-paths entry "${pathspec}" must name a path`);
+    }
+    // "*", "**" and "*/*" match the whole tree: the sync would then have nothing left to
+    // publish and would report up-to-date on every run, which reads as a working sync.
+    const normalised = pathspec.replace(/^\.\//, '');
+    if (/^[*/]+$/.test(normalised.replace(/\/+$/, ''))) {
+        throw new Error(`exclude-paths entry "${pathspec}" must not match the whole tree`);
+    }
+}
 class GitError extends Error {
     exitCode;
     constructor(message, exitCode) { super(message); this.exitCode = exitCode; }
@@ -34515,6 +34550,82 @@ async function listCommits(cwd, from, to, limit = 30) {
         return { sha: line.slice(0, sep), subject: line.slice(sep + 1) };
     });
 }
+/** The conflicted paths of the merge in progress, optionally limited to some pathspecs. */
+async function unmergedPaths(cwd, pathspecs = []) {
+    const out = await git(cwd, [
+        'diff', '--name-only', '-z', '--diff-filter=U', ...(pathspecs.length > 0 ? ['--', ...pathspecs] : []),
+    ]);
+    return out.split('\0').filter(path => path.length > 0);
+}
+/** Whether the index - the tree the next commit would create - matches `treeish`. */
+async function indexMatches(cwd, treeish) {
+    try {
+        await git(cwd, ['diff', '--cached', '--quiet', treeish]);
+        return true;
+    }
+    catch (error) {
+        if (error instanceof GitError && error.exitCode === 1)
+            return false;
+        throw error;
+    }
+}
+/** Whether the index differs from HEAD, optionally limited to one pathspec. */
+async function stagedChanges(cwd, pathspec) {
+    try {
+        await git(cwd, ['diff', '--cached', '--quiet', ...(pathspec ? ['--', pathspec] : [])]);
+        return false;
+    }
+    catch (error) {
+        if (error instanceof GitError && error.exitCode === 1)
+            return true;
+        throw error;
+    }
+}
+/**
+ * Put every excluded pathspec back to its content in `targetSha`.
+ *
+ * Returns the pathspecs whose merge result differed, so the caller can report what it kept
+ * and decide whether the merge still has anything to publish.
+ *
+ * -f discards the merge's version of the path (an unmerged entry included) and
+ * --ignore-unmatch keeps a pathspec the index does not carry a no-op instead of an error;
+ * the following checkout restores the target's copy when the target has one.
+ */
+async function resetExcludedPaths(workspace, targetSha, pathspecs) {
+    const changed = [];
+    for (const pathspec of pathspecs) {
+        await git(workspace, ['rm', '-r', '-q', '-f', '--ignore-unmatch', '--', pathspec]);
+        try {
+            await git(workspace, ['checkout', targetSha, '--', pathspec]);
+        }
+        catch (error) {
+            // Exit 1 is "pathspec did not match", which is the target not carrying the path at all:
+            // leaving it absent is the correct result, not an error. Anything else is a real failure.
+            if (!(error instanceof GitError) || error.exitCode !== 1)
+                throw error;
+        }
+        if (await stagedChanges(workspace, pathspec))
+            changed.push(pathspec);
+    }
+    return changed;
+}
+/**
+ * The files inside `pathspecs` whose content the merge would have changed.
+ *
+ * Computed before the paths are reset. The worktree holds the merge result for everything the
+ * merge resolved on its own, and an unmerged entry keeps the target's copy, so the conflicted
+ * paths are added from the unmerged list instead of from a diff - which is also what makes one
+ * command cover the committed-merge and conflicted-merge cases alike.
+ */
+async function excludedFilesIn(workspace, targetSha, pathspecs) {
+    const files = new Set(await unmergedPaths(workspace, pathspecs));
+    const out = await git(workspace, ['diff', '--name-only', '-z', targetSha, '--', ...pathspecs]);
+    for (const file of out.split('\0')) {
+        if (file.length > 0)
+            files.add(file);
+    }
+    return [...files].sort();
+}
 async function syncRepository(opts) {
     const { workspace, originUrl, upstreamUrl, targetBranch, upstreamBranch, headBranch, mergeStrategy, mergeMessage, push, } = opts;
     await mkdir$1(workspace, { recursive: true });
@@ -34525,6 +34636,13 @@ async function syncRepository(opts) {
     }
     if (!headBranch.startsWith('sync/'))
         throw new Error('head-branch must be in the reserved sync/ namespace');
+    const excludePaths = (opts.excludePaths ?? []).map(pathspec => pathspec.trim()).filter(pathspec => pathspec.length > 0);
+    for (const pathspec of excludePaths)
+        validateExcludePath(pathspec);
+    if (excludePaths.length > 0 && mergeStrategy === 'tip') {
+        throw new Error('exclude-paths requires merge-strategy: merge; "tip" publishes the source tip unchanged, ' +
+            'so it cannot keep the target branch\'s copy of a path.');
+    }
     await git(workspace, ['init', '--template=', '--initial-branch=main']);
     await git(workspace, ['config', 'user.name', 'github-actions[bot]']);
     await git(workspace, ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com']);
@@ -34567,18 +34685,68 @@ async function syncRepository(opts) {
         throw new Error('Existing head branch is not verified for this sync. Use a new head or explicitly set allow-head-update: true to adopt it.');
     }
     let status = 'synced';
+    let excludedPaths = [];
+    let excludedFiles = [];
+    let exclusionsApplied = false;
+    // A run whose only incoming change was excluded still reports what it withheld: "up-to-date"
+    // with nothing said is the exact shape of a quiet run that suppressed a pin bump.
+    const upToDate = () => ({
+        status: 'up-to-date', targetSha, upstreamSha, headSha: targetSha, commitCount: 0, commits: [], pushed: false,
+        ...(excludedPaths.length > 0 ? { excludedPaths } : {}),
+        ...(excludedFiles.length > 0 ? { excludedFiles } : {}),
+    });
     await git(workspace, ['checkout', '-B', headBranch, targetSha]);
     try {
         // Check mergeability even in tip mode; operational failures are not conflicts.
         await git(workspace, ['merge', '--no-edit', '-m', mergeMessage, upstreamSha]);
     }
     catch (error) {
-        if (!(error instanceof GitError) || error.exitCode !== 1 ||
-            !(await git(workspace, ['ls-files', '--unmerged'])).trim())
+        if (!(error instanceof GitError) || error.exitCode !== 1)
             throw error;
-        await git(workspace, ['merge', '--abort']);
-        await git(workspace, ['checkout', '-B', headBranch, upstreamSha]);
-        status = 'conflicts';
+        const unmerged = await unmergedPaths(workspace);
+        if (unmerged.length === 0)
+            throw error;
+        // A conflict confined to exclude-paths is the case the option exists for: those paths
+        // belong to the target branch, so keeping its copy resolves the conflict rather than
+        // asking a human to. Anything outside them is a real conflict and keeps today's behaviour.
+        const excludedUnmerged = excludePaths.length > 0 ? await unmergedPaths(workspace, excludePaths) : [];
+        if (excludedUnmerged.length !== unmerged.length) {
+            await git(workspace, ['merge', '--abort']);
+            await git(workspace, ['checkout', '-B', headBranch, upstreamSha]);
+            status = 'conflicts';
+        }
+        else {
+            excludedFiles = await excludedFilesIn(workspace, targetSha, excludePaths);
+            excludedPaths = await resetExcludedPaths(workspace, targetSha, excludePaths);
+            exclusionsApplied = true;
+            if (await indexMatches(workspace, targetSha)) {
+                // Everything the merge brought in was inside the excluded paths: nothing to publish.
+                await git(workspace, ['merge', '--abort']);
+                return upToDate();
+            }
+            await git(workspace, ['commit', '--no-edit']);
+        }
+    }
+    if (status === 'synced' && excludePaths.length > 0 && !exclusionsApplied) {
+        excludedFiles = await excludedFilesIn(workspace, targetSha, excludePaths);
+        const changed = await resetExcludedPaths(workspace, targetSha, excludePaths);
+        if (changed.length > 0) {
+            excludedPaths = changed;
+            if (await indexMatches(workspace, targetSha)) {
+                // Restoring the excluded paths undid everything the source brought: nothing to publish.
+                await git(workspace, ['checkout', '-B', headBranch, targetSha]);
+                return upToDate();
+            }
+            const parents = (await git(workspace, ['rev-list', '--parents', '-n', '1', 'HEAD'])).trim().split(/\s+/).length - 1;
+            if (parents >= 2) {
+                // The merge commit exists already, so the restored paths are folded into it.
+                await git(workspace, ['commit', '--amend', '--no-edit']);
+            }
+            else {
+                // The merge fast-forwarded to the upstream tip, so the restore needs its own commit.
+                await git(workspace, ['commit', '-m', mergeMessage]);
+            }
+        }
     }
     if (mergeStrategy === 'tip' && status !== 'conflicts') {
         await git(workspace, ['checkout', '-B', headBranch, upstreamSha]);
@@ -34595,7 +34763,11 @@ async function syncRepository(opts) {
         await git(workspace, ['push', `--force-with-lease=refs/heads/${headBranch}:${observed}`, 'origin', `refs/heads/${headBranch}:refs/heads/${headBranch}`], { url: originUrl, token: opts.originToken });
         pushed = true;
     }
-    return { status, targetSha, upstreamSha, headSha, commitCount, commits, pushed };
+    return {
+        status, targetSha, upstreamSha, headSha, commitCount, commits, pushed,
+        ...(excludedPaths.length > 0 ? { excludedPaths } : {}),
+        ...(excludedFiles.length > 0 ? { excludedFiles } : {}),
+    };
 }
 
 // PEP 440 version parsing and specifier matching.
@@ -35768,6 +35940,21 @@ function csvInput(name) {
         .map(item => item.trim())
         .filter(item => item.length > 0);
 }
+/** A list input separated by commas and/or newlines, which is how pathspecs read in YAML. */
+function pathListInput(name) {
+    return getInput(name)
+        .split(/[\n,]/)
+        .map(item => item.trim())
+        .filter(item => item.length > 0);
+}
+/** How many withheld files a human-readable report lists before it summarises the rest. */
+const WITHHELD_LIST_LIMIT = 20;
+/** A file list as prose, bounded so a large exclusion cannot flood the summary or the PR body. */
+function describeFiles(files, escape) {
+    const shown = files.slice(0, WITHHELD_LIST_LIMIT).map(escape);
+    const rest = files.length - shown.length;
+    return `${shown.join(', ')}${rest > 0 ? ` … and ${rest} more` : ''}`;
+}
 async function findOpenPullRequest(octokit, owner, repo, head, base) {
     const { data } = await octokit.rest.pulls.list({
         owner,
@@ -35790,12 +35977,20 @@ async function openOrUpdatePullRequest(octokit, owner, repo, head, base, title, 
     info(`Opened pull request #${data.number}: ${data.html_url}`);
     return data;
 }
-function buildPullRequestBody(result, server, upstreamRepo, upstreamBranch, targetBranch) {
+function buildPullRequestBody(result, server, upstreamRepo, upstreamBranch, targetBranch, excludePaths) {
     const custom = getInput('pr-body').trim();
     if (custom)
         return custom;
     upstreamBranch = markdown(upstreamBranch);
     targetBranch = markdown(targetBranch);
+    const keptNote = excludePaths.length > 0
+        ? `Paths excluded from this sync keep ${targetBranch}'s version: ` +
+            `${excludePaths.map(markdown).join(', ')}.\n\n` +
+            (result.excludedFiles && result.excludedFiles.length > 0
+                ? `> [!NOTE]\n> This sync withheld ${result.excludedFiles.length} incoming ` +
+                    `file(s) under those paths: ${describeFiles(result.excludedFiles, markdown)}.\n\n`
+                : '')
+        : '';
     const conflictBanner = result.status === 'conflicts'
         ? `> [!WARNING]\n> Merging ${upstreamBranch} into ${targetBranch} conflicts. ` +
             `The head branch points at upstream's tip; resolve the conflicts in this pull request.\n\n`
@@ -35806,6 +36001,7 @@ function buildPullRequestBody(result, server, upstreamRepo, upstreamBranch, targ
         : '';
     return (`${conflictBanner}This pull request brings **${result.commitCount} commit(s)** from ` +
         `[${upstreamRepo}](${server}/${upstreamRepo}) ${upstreamBranch} into ${targetBranch}.\n\n` +
+        keptNote +
         `### Incoming commits\n${commits.join('\n')}${overflow}\n\n---\n` +
         `Automated by the [basic-ops-tasks](${server}/ruivieira/basic-ops-tasks)/fork-sync action.`);
 }
@@ -35896,6 +36092,12 @@ async function run() {
     if (mergeStrategy !== 'merge' && mergeStrategy !== 'tip') {
         throw new Error(`merge-strategy must be "merge" or "tip", got "${mergeStrategy}".`);
     }
+    // Pathspecs the target branch owns: the merge never changes them, and a conflict confined
+    // to them resolves in the target's favour. syncRepository validates each entry.
+    const excludePaths = pathListInput('exclude-paths');
+    if (excludePaths.length > 0) {
+        info(`Keeping ${excludePaths.join(', ')} from "${targetBranch}" (exclude-paths)`);
+    }
     const server = (process.env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/, '');
     const originUrl = remoteUrl(server, `${forkOwner}/${forkRepo}`);
     const upstreamUrl = remoteUrl(server, upstreamRepo);
@@ -35920,6 +36122,7 @@ async function run() {
             mergeMessage: `Merge ${upstreamRepo}:${upstreamBranch} into ${targetBranch}`,
             push: !dryRun,
             failOnConflict,
+            excludePaths,
             allowHeadUpdate,
             originToken: token,
             upstreamToken,
@@ -35933,6 +36136,7 @@ async function run() {
     setOutput('target-sha', result.targetSha);
     setOutput('upstream-sha', result.upstreamSha);
     setOutput('commit-count', String(result.commitCount));
+    setOutput('excluded-files', (result.excludedFiles ?? []).join('\n'));
     setOutput('pushed', String(result.pushed));
     info(`Sync result: ${result.status} — ${result.commitCount} commit(s), head ${result.headSha.slice(0, 7)}`);
     let pullRequest;
@@ -35946,7 +36150,7 @@ async function run() {
         info(`Pushed "${headBranch}" to ${forkOwner}/${forkRepo} (skip-pr: true, no pull request).`);
     }
     else {
-        const body = `${buildPullRequestBody(result, server, upstreamRepo, upstreamBranch, targetBranch)}\n\n${marker}`;
+        const body = `${buildPullRequestBody(result, server, upstreamRepo, upstreamBranch, targetBranch, excludePaths)}\n\n${marker}`;
         pullRequest = await openOrUpdatePullRequest(octokit, forkOwner, forkRepo, headBranch, targetBranch, title, body);
         const labels = csvInput('labels');
         const assignees = csvInput('assignees');
@@ -35990,6 +36194,12 @@ async function run() {
         `target: <a href="${html(server)}/${html(forkOwner)}/${html(forkRepo)}/tree/${encodeURIComponent(targetBranch)}">${html(forkOwner)}/${html(forkRepo)}:${html(targetBranch)}</a> @ ` +
             `<a href="${html(server)}/${html(forkOwner)}/${html(forkRepo)}/commit/${result.targetSha}">${result.targetSha.slice(0, 7)}</a>`,
         `incoming commits: ${result.commitCount}`,
+        ...(result.excludedPaths && result.excludedPaths.length > 0
+            ? [`kept from ${html(targetBranch)}: ${result.excludedPaths.map(html).join(', ')}`]
+            : []),
+        ...(result.excludedFiles && result.excludedFiles.length > 0
+            ? [`withheld (${result.excludedFiles.length}): ${describeFiles(result.excludedFiles, html)}`]
+            : []),
         `pull request: ${pullRequest ? `<a href="${html(pullRequest.html_url)}">#${pullRequest.number}</a>` : 'none'}`,
     ])
         .write();
