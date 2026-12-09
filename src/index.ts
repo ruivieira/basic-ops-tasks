@@ -68,6 +68,25 @@ function csvInput(name: string): string[] {
     .filter(item => item.length > 0)
 }
 
+/** A list input separated by commas and/or newlines, which is how pathspecs read in YAML. */
+function pathListInput(name: string): string[] {
+  return core
+    .getInput(name)
+    .split(/[\n,]/)
+    .map(item => item.trim())
+    .filter(item => item.length > 0)
+}
+
+/** How many withheld files a human-readable report lists before it summarises the rest. */
+const WITHHELD_LIST_LIMIT = 20
+
+/** A file list as prose, bounded so a large exclusion cannot flood the summary or the PR body. */
+function describeFiles(files: string[], escape: (text: string) => string): string {
+  const shown = files.slice(0, WITHHELD_LIST_LIMIT).map(escape)
+  const rest = files.length - shown.length
+  return `${shown.join(', ')}${rest > 0 ? ` … and ${rest} more` : ''}`
+}
+
 async function findOpenPullRequest(
   octokit: Octokit,
   owner: string,
@@ -111,13 +130,23 @@ function buildPullRequestBody(
   server: string,
   upstreamRepo: string,
   upstreamBranch: string,
-  targetBranch: string
+  targetBranch: string,
+  excludePaths: string[]
 ): string {
   const custom = core.getInput('pr-body').trim()
   if (custom) return custom
 
   upstreamBranch = markdown(upstreamBranch)
   targetBranch = markdown(targetBranch)
+  const keptNote =
+    excludePaths.length > 0
+      ? `Paths excluded from this sync keep ${targetBranch}'s version: ` +
+        `${excludePaths.map(markdown).join(', ')}.\n\n` +
+        (result.excludedFiles && result.excludedFiles.length > 0
+          ? `> [!NOTE]\n> This sync withheld ${result.excludedFiles.length} incoming ` +
+            `file(s) under those paths: ${describeFiles(result.excludedFiles, markdown)}.\n\n`
+          : '')
+      : ''
   const conflictBanner =
     result.status === 'conflicts'
       ? `> [!WARNING]\n> Merging ${upstreamBranch} into ${targetBranch} conflicts. ` +
@@ -131,6 +160,7 @@ function buildPullRequestBody(
   return (
     `${conflictBanner}This pull request brings **${result.commitCount} commit(s)** from ` +
     `[${upstreamRepo}](${server}/${upstreamRepo}) ${upstreamBranch} into ${targetBranch}.\n\n` +
+    keptNote +
     `### Incoming commits\n${commits.join('\n')}${overflow}\n\n---\n` +
       `Automated by the [basic-ops-tasks](${server}/ruivieira/basic-ops-tasks)/fork-sync action.`
   )
@@ -248,6 +278,13 @@ async function run(): Promise<void> {
     throw new Error(`merge-strategy must be "merge" or "tip", got "${mergeStrategy}".`)
   }
 
+  // Pathspecs the target branch owns: the merge never changes them, and a conflict confined
+  // to them resolves in the target's favour. syncRepository validates each entry.
+  const excludePaths = pathListInput('exclude-paths')
+  if (excludePaths.length > 0) {
+    core.info(`Keeping ${excludePaths.join(', ')} from "${targetBranch}" (exclude-paths)`)
+  }
+
   const server = (process.env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/, '')
   const originUrl = remoteUrl(server, `${forkOwner}/${forkRepo}`)
   const upstreamUrl = remoteUrl(server, upstreamRepo)
@@ -277,6 +314,7 @@ async function run(): Promise<void> {
       mergeMessage: `Merge ${upstreamRepo}:${upstreamBranch} into ${targetBranch}`,
       push: !dryRun,
       failOnConflict,
+      excludePaths,
       allowHeadUpdate,
       originToken: token,
       upstreamToken,
@@ -290,6 +328,7 @@ async function run(): Promise<void> {
   core.setOutput('target-sha', result.targetSha)
   core.setOutput('upstream-sha', result.upstreamSha)
   core.setOutput('commit-count', String(result.commitCount))
+  core.setOutput('excluded-files', (result.excludedFiles ?? []).join('\n'))
   core.setOutput('pushed', String(result.pushed))
   core.info(`Sync result: ${result.status} — ${result.commitCount} commit(s), head ${result.headSha.slice(0, 7)}`)
 
@@ -302,7 +341,7 @@ async function run(): Promise<void> {
   } else if (skipPr) {
     core.info(`Pushed "${headBranch}" to ${forkOwner}/${forkRepo} (skip-pr: true, no pull request).`)
   } else {
-    const body = `${buildPullRequestBody(result, server, upstreamRepo, upstreamBranch, targetBranch)}\n\n${marker}`
+    const body = `${buildPullRequestBody(result, server, upstreamRepo, upstreamBranch, targetBranch, excludePaths)}\n\n${marker}`
     pullRequest = await openOrUpdatePullRequest(octokit, forkOwner, forkRepo, headBranch, targetBranch, title, body)
 
     const labels = csvInput('labels')
@@ -347,6 +386,12 @@ async function run(): Promise<void> {
       `target: <a href="${html(server)}/${html(forkOwner)}/${html(forkRepo)}/tree/${encodeURIComponent(targetBranch)}">${html(forkOwner)}/${html(forkRepo)}:${html(targetBranch)}</a> @ ` +
         `<a href="${html(server)}/${html(forkOwner)}/${html(forkRepo)}/commit/${result.targetSha}">${result.targetSha.slice(0, 7)}</a>`,
       `incoming commits: ${result.commitCount}`,
+      ...(result.excludedPaths && result.excludedPaths.length > 0
+        ? [`kept from ${html(targetBranch)}: ${result.excludedPaths.map(html).join(', ')}`]
+        : []),
+      ...(result.excludedFiles && result.excludedFiles.length > 0
+        ? [`withheld (${result.excludedFiles.length}): ${describeFiles(result.excludedFiles, html)}`]
+        : []),
       `pull request: ${pullRequest ? `<a href="${html(pullRequest.html_url)}">#${pullRequest.number}</a>` : 'none'}`,
     ])
     .write()

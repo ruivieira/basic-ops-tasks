@@ -158,6 +158,45 @@ consume substantial disk; apply job timeouts and use trusted sources.
 6. Push only the dedicated head with an explicit force-with-lease snapshot, then
    create/update its PR and write outputs/summary.
 
+### Paths the target branch owns
+
+`exclude-paths` names pathspecs whose content is always the target branch's: the merge
+never changes them, and a conflict that falls **entirely** inside them is resolved by
+keeping the target's copy instead of failing the run. A conflict anywhere else still
+behaves as above, so the option cannot hide a real conflict.
+
+Use it for paths the destination owns and the source does not — generated files, or
+per-branch build definitions kept only on the branch they build. For example, a
+midstream branch that keeps Konflux `.tekton/` PipelineRuns while upstream has none:
+
+```yaml
+- uses: ruivieira/basic-ops-tasks@<REVIEWED_FULL_COMMIT_SHA>
+  with:
+    mode: branch
+    source-branch: main
+    target-branch: stable
+    merge-strategy: merge
+    fail-on-conflict: true
+    exclude-paths: |
+      .tekton/
+      docs/generated/
+```
+
+`exclude-paths` requires `merge-strategy: merge`: `tip` publishes the source tip
+unchanged, so it cannot keep the target's copy of a path. Entries must be relative
+pathspecs inside the repository; pathspec magic (`:(...)`, `:!`), absolute paths and
+`..` are rejected because they would change the match or reach outside the checkout,
+and so are whole-tree patterns (`*`, `**`, `*/*`), which would leave the sync with
+nothing to publish while still reporting success. An entry that the target does not
+carry stays absent after the merge, so the sync cannot reintroduce a generated path
+the target removed.
+
+An excluded path stops receiving source changes, and a confined conflict is resolved
+without asking anyone, so each run reports what that cost: the `excluded-files` output
+lists the incoming files the exclusion withheld, and the job summary and pull request
+body name them. Read it before merging a sync whose exclusion you did not expect to do
+anything - a withheld pin bump or workflow fix looks exactly like a quiet run.
+
 ### Head names and adoption
 
 Default heads are `sync/<sha256>`, derived from mode, destination repository,
@@ -329,7 +368,8 @@ this platform".
 | `head-branch` | `sync/<identity-sha256>` | Dedicated PR head; must be in `sync/`. |
 | `allow-head-update` | `false` | Explicit adoption/update without matching open PR identity. |
 | `merge-strategy` | `merge` | `merge` or `tip`; both check mergeability. |
-| `fail-on-conflict` | `false` | Reject conflicts before publishing anything. |
+| `fail-on-conflict` | `false` | Reject conflicts before publishing anything. Conflicts confined to `exclude-paths` are resolved, not rejected. |
+| `exclude-paths` | empty | Comma- or newline-separated pathspecs that always keep the target branch's content (e.g. `.tekton/,docs/generated`). Requires `merge-strategy: merge`. |
 | `pr-title` | generated | Conventional-commit-style title for new PRs. |
 | `pr-body` | generated | Custom Markdown; the identity marker is appended in all cases. |
 | `labels` | empty | Comma-separated labels; failures are warnings. |
@@ -355,6 +395,7 @@ this platform".
 | `target-sha`, `upstream-sha` | Fetched target/source SHAs. |
 | `commit-count` | Commits the head brings to the target. |
 | `pushed` | Whether a push succeeded. |
+| `excluded-files` | Newline-separated files under `exclude-paths` whose incoming content this run withheld. |
 | `checked-count` | `python-index`: requirements inspected. |
 | `failed-count` | `python-index`: requirements missing or failing to resolve. |
 | `skipped-count` | `python-index`: requirements skipped (local paths, editables, unsatisfied markers). |
